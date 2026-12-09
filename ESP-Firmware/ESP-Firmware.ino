@@ -1,7 +1,7 @@
 // NodeMCU (ESP8266) + MPU6050 -> UDP stream to the Raspberry Pi.
 //
 // Wiring (NodeMCU -> MPU6050):
-//   3V3 -> VCC, GND -> GND, D1 (GPIO5) -> SCL, D2 (GPIO4) -> SDA, AD0 -> GND (address 0x68)
+//   3V3 -> VCC, GND -> GND, D1 (GPIO5) -> SDA, D2 (GPIO4) -> SCL, AD0 -> GND (address 0x68)
 //
 // Samples accel + gyro at 100 Hz through the MPU6050 FIFO and sends one UDP packet
 // per 10 samples. Packet layout (little-endian):
@@ -14,13 +14,10 @@
 #include <time.h>
 #include <sys/time.h>
 
-// ---- WiFi credentials ----
-const char *WIFI_SSID = "YOUR_WIFI_SSID";
-const char *WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+#include "secrets.h"  // WIFI_SSID, WIFI_PASSWORD, PI_IP (see secrets.h.example)
 
 // ---- Raspberry Pi receiver ----
-const IPAddress PI_IP(192, 168, 1, 100);  // the Pi's LAN IP address
-const uint16_t PI_PORT = 5005;            // must match UDP_PORT in server/stream_to_influx.py
+const uint16_t PI_PORT = 5005;  // must match UDP_PORT in server/stream_to_influx.py
 
 // ---- MPU6050 registers ----
 const uint8_t MPU_ADDR = 0x68;
@@ -107,7 +104,7 @@ void sendPacket() {
 
 void setup() {
   Serial.begin(115200);
-  Wire.begin(D2, D1);  // SDA, SCL
+  Wire.begin(D1, D2);  // SDA, SCL
   Wire.setClock(400000);
   setupMpu();
 

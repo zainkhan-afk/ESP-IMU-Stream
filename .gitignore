@@ -1,3 +1,4 @@
 .env
 __pycache__/
 CLAUDE.md
+ESP-Firmware/secrets.h
