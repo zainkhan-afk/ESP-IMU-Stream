@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MPU6050 live</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.min.css">
+<script src="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js"></script>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: #fafafa; color: #1a1a1a; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 12px 16px; background: #fff; border-bottom: 1px solid #e4e4e4; }
+  h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  #status { color: #666; }
+  #status.live { color: #1a7f37; }
+  #status.bad { color: #c62828; }
+  #rate { margin-left: auto; color: #666; font-variant-numeric: tabular-nums; }
+  main { padding: 4px 0 8px; }
+  .strip { padding: 6px 16px 0; }
+  .label { display: flex; gap: 8px; font-size: 12px; color: #555; }
+  .label b { color: #1a1a1a; font-weight: 600; }
+  .value { margin-left: auto; font-variant-numeric: tabular-nums; color: #1a1a1a; }
+</style>
+</head>
+<body>
+<header>
+  <h1>MPU6050 live</h1>
+  <span id="status">connecting…</span>
+  <span id="rate"></span>
+</header>
+<main id="charts"></main>
+<script>
+const WINDOW_S = 10;  // seconds of data shown
+const SERIES = [
+  { name: "ax", title: "Acceleration X", unit: "g",     color: "#d93a3a", digits: 5 },
+  { name: "ay", title: "Acceleration Y", unit: "g",     color: "#2f9e44", digits: 5 },
+  { name: "az", title: "Acceleration Z", unit: "g",     color: "#1c7ed6", digits: 5 },
+  { name: "gx", title: "Rotation X",     unit: "°/s",   color: "#d93a3a", digits: 3 },
+  { name: "gy", title: "Rotation Y",     unit: "°/s",   color: "#2f9e44", digits: 3 },
+  { name: "gz", title: "Rotation Z",     unit: "°/s",   color: "#1c7ed6", digits: 3 },
+];
+
+const t = [];                          // seconds since epoch
+const values = SERIES.map(() => []);
+let tEnd = 0, dirty = false, received = 0, lastDataAt = 0;
+
+const container = document.getElementById("charts");
+const valueEls = [];
+
+function chartSize() {
+  const header = document.querySelector("header").offsetHeight;
+  return {
+    width: container.clientWidth - 32,
+    height: Math.max(80, Math.floor((window.innerHeight - header - 16) / SERIES.length) - 28),
+  };
+}
+
+const charts = SERIES.map((s, i) => {
+  const strip = document.createElement("div");
+  strip.className = "strip";
+  strip.innerHTML = `<div class="label"><b>${s.title}</b><span>${s.unit}</span><span class="value"></span></div>`;
+  container.append(strip);
+  valueEls.push(strip.querySelector(".value"));
+  const last = i === SERIES.length - 1;
+  return new uPlot({
+    ...chartSize(),
+    legend: { show: false },
+    cursor: { sync: { key: "imu" } },
+    scales: { x: { time: true, range: () => [tEnd - WINDOW_S, tEnd] } },
+    axes: [
+      last ? { stroke: "#555" } : { stroke: "#555", size: 6, values: (u, splits) => splits.map(() => "") },
+      { stroke: "#555", size: 70 },
+    ],
+    series: [{}, { label: s.name, stroke: s.color, width: 1 }],
+  }, [t, values[i]], strip);
+});
+
+window.addEventListener("resize", () => charts.forEach(c => c.setSize(chartSize())));
+
+function setStatus(text, cls = "") {
+  const el = document.getElementById("status");
+  el.textContent = text;
+  el.className = cls;
+}
+
+const stream = new EventSource("/stream");
+stream.onopen = () => setStatus("connected, waiting for data…");
+stream.onerror = () => setStatus("disconnected from Pi, retrying…", "bad");
+stream.onmessage = (e) => {
+  for (const [ms, ...v] of JSON.parse(e.data)) {
+    t.push(ms / 1000);
+    v.forEach((x, i) => values[i].push(x));
+    received++;
+  }
+  tEnd = t[t.length - 1];
+  const cut = t.findIndex(x => x >= tEnd - WINDOW_S - 1);  // drop data older than the window
+  if (cut > 0) {
+    t.splice(0, cut);
+    values.forEach(a => a.splice(0, cut));
+  }
+  lastDataAt = Date.now();
+  dirty = true;
+};
+
+setInterval(() => {
+  document.getElementById("rate").textContent = `${received} samples/s`;
+  received = 0;
+  if (stream.readyState !== EventSource.OPEN) return;
+  if (Date.now() - lastDataAt > 2000) setStatus("connected, no data from ESP", "bad");
+  else setStatus("live", "live");
+}, 1000);
+
+function draw() {
+  if (dirty) {
+    dirty = false;
+    charts.forEach((c, i) => c.setData([t, values[i]]));
+    SERIES.forEach((s, i) => {
+      const v = values[i][values[i].length - 1];
+      valueEls[i].textContent = v === undefined ? "" : v.toFixed(s.digits);
+    });
+  }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

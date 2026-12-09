@@ -1,12 +1,15 @@
-"""Receive MPU6050 samples from the ESP8266 over UDP and write them to InfluxDB Cloud.
+"""Receive MPU6050 samples from the ESP8266 over UDP, write them to InfluxDB Cloud
+and serve a live view of the stream at http://<pi-ip>:8080.
 
 Settings and secrets are read from the .env file next to this script.
 Run: python3 stream_to_influx.py
 """
 
 import gzip
+import json
 import logging
 import os
+import queue
 import socket
 import struct
 import threading
@@ -15,9 +18,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 UDP_PORT = 5005  # must match PI_PORT in the firmware
+LIVE_PORT = 8080  # live page: http://<pi-ip>:8080
+LIVE_PAGE = Path(__file__).with_name("live.html")
 
 HEADER = struct.Struct("<IB")  # seq, sample count
 RECORD = struct.Struct("<Q6h")  # time_ms, ax, ay, az, gx, gy, gz
@@ -43,7 +49,7 @@ def load_env(path):
             os.environ.setdefault(key.strip(), value)
 
 
-def receive(sock, buffer):
+def receive(sock, buffer, live):
     last_seq = None
     while True:
         data, addr = sock.recvfrom(2048)
@@ -60,19 +66,97 @@ def receive(sock, buffer):
                 log.info("ESP restarted")
         last_seq = seq
         buffer.append(data)
+        live.publish(data)
+
+
+def decode(data):
+    """Yield (time_ms, ax, ay, az in g, gx, gy, gz in deg/s) for each sample in a packet."""
+    _, count = HEADER.unpack_from(data)
+    for i in range(count):
+        t, ax, ay, az, gx, gy, gz = RECORD.unpack_from(data, HEADER.size + i * RECORD.size)
+        yield (
+            t,
+            ax / ACCEL_LSB_PER_G, ay / ACCEL_LSB_PER_G, az / ACCEL_LSB_PER_G,
+            gx / GYRO_LSB_PER_DPS, gy / GYRO_LSB_PER_DPS, gz / GYRO_LSB_PER_DPS,
+        )
 
 
 def to_line_protocol(packets):
-    lines = []
-    for data in packets:
-        _, count = HEADER.unpack_from(data)
-        for i in range(count):
-            t, ax, ay, az, gx, gy, gz = RECORD.unpack_from(data, HEADER.size + i * RECORD.size)
-            lines.append(
-                f"imu ax={ax / ACCEL_LSB_PER_G:.5f},ay={ay / ACCEL_LSB_PER_G:.5f},az={az / ACCEL_LSB_PER_G:.5f},"
-                f"gx={gx / GYRO_LSB_PER_DPS:.3f},gy={gy / GYRO_LSB_PER_DPS:.3f},gz={gz / GYRO_LSB_PER_DPS:.3f} {t}"
-            )
+    lines = [
+        f"imu ax={ax:.5f},ay={ay:.5f},az={az:.5f},gx={gx:.3f},gy={gy:.3f},gz={gz:.3f} {t}"
+        for data in packets
+        for t, ax, ay, az, gx, gy, gz in decode(data)
+    ]
     return "\n".join(lines).encode()
+
+
+class Live:
+    """Fans incoming packets out to every open live page."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.subscribers = set()
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=100)
+        with self.lock:
+            self.subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self.lock:
+            self.subscribers.discard(q)
+
+    def publish(self, data):
+        with self.lock:
+            for q in self.subscribers:
+                try:
+                    q.put_nowait(data)
+                except queue.Full:  # browser not keeping up: skip
+                    pass
+
+
+def serve_live(live):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/":
+                body = LIVE_PAGE.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/stream":  # Server-Sent Events: one JSON array of samples per packet
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                q = live.subscribe()
+                try:
+                    while True:
+                        try:
+                            rows = [
+                                [t, round(ax, 5), round(ay, 5), round(az, 5), round(gx, 3), round(gy, 3), round(gz, 3)]
+                                for t, ax, ay, az, gx, gy, gz in decode(q.get(timeout=15))
+                            ]
+                            message = f"data: {json.dumps(rows)}\n\n"
+                        except queue.Empty:
+                            message = ": keepalive\n\n"
+                        self.wfile.write(message.encode())
+                except OSError:  # browser closed the page
+                    pass
+                finally:
+                    live.unsubscribe(q)
+            else:
+                self.send_error(404)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("0.0.0.0", LIVE_PORT), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log.info("live page on http://0.0.0.0:%d", LIVE_PORT)
 
 
 def write(url, token, body):
@@ -145,8 +229,11 @@ def main():
     sock.bind(("0.0.0.0", UDP_PORT))
     log.info("listening on UDP port %d", UDP_PORT)
 
+    live = Live()
+    serve_live(live)
+
     buffer = deque(maxlen=BUFFER_PACKETS)
-    threading.Thread(target=receive, args=(sock, buffer), daemon=True).start()
+    threading.Thread(target=receive, args=(sock, buffer, live), daemon=True).start()
     upload(buffer, url, os.environ["INFLUX_TOKEN"])
 
 
